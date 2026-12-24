@@ -2,7 +2,7 @@
    discovery, read-only console, drive dashboard, profile selection, replay and session saving.
    Vehicle-specific features come from the active profile (profiles/*.js). */
 'use strict';
-const VERSION = '0.15';
+const VERSION = '0.16';
 let reading=false, loopTimer=null, busy=false, lastRpm=0, surveyReport=null;
 
 const setStatus = (s,on=false) => { $('status').textContent=s; $('dot').classList.toggle('live',on); };
@@ -15,6 +15,8 @@ function setButtons(){
   $('disconnect').classList.toggle('hidden', !on);
   for (const id of ['live','openDrive','scan','ready','survey','probeId','sweep','watch','csend', ...(activeProfile?.buttons || [])]) if ($(id)) $(id).disabled = !on || busy;
   $('replayBox').classList.toggle('hidden', on);
+  $('connectHelp').classList.toggle('hidden', on);
+  $('jobsHint').textContent = on ? 'Tap a job to go to its steps.' : 'Connect first, then tap a job to go to its steps. Jobs made for your car appear once it is recognised.';
 }
 
 /* ---------- Live data ---------- */
@@ -463,6 +465,7 @@ function applyProfile(p){
   activeProfile?.stop?.();
   activeProfile = p;
   $('profileCards').innerHTML = p.cardsHtml || '';
+  $('profileJobs').innerHTML = p.jobsHtml || '';
   $('profileOverlays').innerHTML = p.overlaysHtml || '';
   $('swRange').innerHTML = (p.sweepPresets || '') + COMMON_SWEEPS;
   $('discNote').innerHTML = p.discoveryNote || '';

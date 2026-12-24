@@ -42,10 +42,13 @@ core/safety.js                read-only allowlist: READ_REQUEST, INIT_AT, isAllo
 core/replay.js                makeReplayResponder (pure): answers requests from a replay file, injectable clock,
                               reports requests the file cannot answer; DROP_FROM_SESSION (never saved, never in a replay)
 core/transport.js             command() queue (refuses anything not allowed by safety.js), BLE / serial / replay transports, initElm, session recorder
+core/shifts.js                automatic-gearbox shift analysis (pure): makeShiftTracker, analyseShifts, summariseShifts, judgeShift,
+                              samplesFromTripCsv. Used by the CR-V's low-gear shift test
 core/profiles.js              registry: registerProfile, detectProfile (by VIN), activeProfile; drive dashboard contract:
                               STD_TILES, DASH_LIMITS, resolveDashboard, tileState, tilesHtml (pure)
 profiles/generic.js           any car, standard OBD only (fallback)
-profiles/honda-crv-2015-diesel.js   CR-V: 22 3083/3087 decoders, gear from ZF ratios, gearbox card, ATF service mode
+profiles/honda-crv-2015-diesel.js   CR-V: 22 3083/3087 decoders, gear from ZF ratios, gearbox card, ATF service mode,
+                              low-gear shift test (guided cold/warm drive, result card, crv-shift-test JSON)
 profiles/mini-f55-2021-b38-petrol.js MINI: standard OBD only (7E8), petrol tiles, gear estimate learned from rpm/speed
 core/app.js                   standard cards, discovery, console, drive dashboard, profile switching, replay UI, wiring
 replays/                      recorded sessions for offline testing (VIN masked, serials removed)
@@ -80,7 +83,7 @@ and expose decoders via `parsers:` on the profile object, so two profiles never 
 
 `id`, `name`, `short` (dashboard title), `filePrefix` (download names), `vehicle` (survey text),
 `match({vin, ecus})` → true for this car (use VIN make + model code only), `ecuNames`, `sweepPresets` (HTML `<optgroup>`s),
-`discoveryNote`, `cardsHtml` / `overlaysHtml` (inserted into `#profileCards` / `#profileOverlays`), `buttons` (ids enabled
+`discoveryNote`, `jobsHtml` (links in “Choose what to do”, `<a class="job" href="#cardId">`), `cardsHtml` / `overlaysHtml` (inserted into `#profileCards` / `#profileOverlays`), `buttons` (ids enabled
 when connected), `init()` (wire the card buttons), `stop()`, `dashboard`, `parsers`.
 
 `dashboard: {tiles, limits, rpmMax, rpmBands, csvExtra, baroEcu, shiftDetector, sample, gear, hideUnsupported}` (all optional; defaults in
@@ -98,6 +101,23 @@ when connected), `init()` (wire the card buttons), `stop()`, `dashboard`, `parse
 - `gear(ctx)` → `{gear, label}` or null: used when `sample()` gives no gear (MINI: `gearFromRatios()` in core/parsers.js).
 - `hideUnsupported: true` reads the engine's 0100/0120/0140 support bitmaps at drive start and hides (and stops polling)
   tiles whose PID is not supported. Their CSV columns stay, empty. Off for the CR-V (its request sequence is fixed).
+
+### Low-gear shift test (CR-V)
+
+- Polls `22 3083` almost exclusively, because the gap between replies limits shift timing. One other PID (49 pedal, 04 load,
+  05 coolant) per five readings, never during a shift. Both shaft speeds come from one block, so each ratio is exact.
+- `dur` has the same definition as the shifts CSV and findings.md (last sample in old gear → first in new). `min`–`dur`
+  brackets the truth; `slide` is the interpolated 10–90 % ratio change; `flare` is slip above the old gear's ratio (the older
+  shifts CSV counts ordinary acceleration as flare too, so do not compare the two flare figures).
+- `WARM_SHIFTS` limits: 1→2 is measured (17 Dec 2026); the other slow limits are scaled estimates until 8 warm shifts are
+  in the browser's own history (`crv-shift-history`, real drives only).
+- File `crv-shift-test/1`: `fields` names the columns of `samples`; `shifts` and `slips` are the results. Upload this for analysis.
+- Saved sessions now have `times` (ms per reply, same order as `responses`), so they can be timed as well.
+
+### Page wording
+
+Every job is a card with numbered steps (`<ol class="steps">`), its button inside the step that uses it, and the last step says
+where the file goes. Developer tools live under “Advanced”.
 
 With "Auto-detect" the page starts on the generic profile and switches once the VIN is read.
 

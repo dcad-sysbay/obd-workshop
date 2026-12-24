@@ -29,15 +29,16 @@ const session = {startedAt:null, entries:[]};
 function recordEntry(cmd, raw){ if (session.entries.length < 30000) session.entries.push({t:Date.now(), cmd, raw}); }
 // Serials and full VINs are never written into a saved session (DROP_FROM_SESSION is in core/replay.js).
 function sessionToReplay(note){
-  const responses = {};
-  for (const {cmd, raw} of session.entries){
+  // times: ms since the first request, one per reply in the same order, so a saved session can be timed afterwards.
+  const responses = {}, times = {}, t0 = session.entries[0]?.t ?? 0;
+  for (const {t, cmd, raw} of session.entries){
     if (DROP_FROM_SESSION.test(cmd)) continue;
     const r = (cmd === '0902' || cmd === '22F190') ? redactVinRaw(raw) : raw;
-    (responses[cmd] ||= []).push(r);
+    (responses[cmd] ||= []).push(r); (times[cmd] ||= []).push(t - t0);
   }
-  for (const k of Object.keys(responses)) if (responses[k].length > 2000) responses[k] = responses[k].slice(-2000);
+  for (const k of Object.keys(responses)) if (responses[k].length > 2000){ responses[k] = responses[k].slice(-2000); times[k] = times[k].slice(-2000); }
   return {format:'obd-replay/1', createdAt:new Date().toISOString(), tool:`OBD Workshop v${VERSION}`, note:note||'',
-          profile: activeProfile?.id || null, adapter: adapterName, redacted:'VIN after 6 characters masked; serial-number IDs removed', responses};
+          profile: activeProfile?.id || null, adapter: adapterName, redacted:'VIN after 6 characters masked; serial-number IDs removed', responses, times};
 }
 
 /* ---------- Command queue (one request at a time) ---------- */

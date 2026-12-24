@@ -1,7 +1,7 @@
 /* Vehicle profile: 2015 Honda CR-V 1.6 i-DTEC, AWD, 9-speed automatic (ZF 9HP48). Ireland.
    Everything Honda-specific lives here: decoded gearbox data (22 3083 / 3087), gear from shaft-speed ratio,
    the ATF service mode and the gearbox live card. Proven on the car — see docs/vehicles/crv/findings.md.
-   Read-only: only 01/09 PIDs and 22 3083 / 22 3087 are requested. */
+   Low-gear shift test: core/shifts.js does the timing. Read-only: only 01/09 PIDs and 22 3083 / 22 3087 are requested. */
 (() => {
 'use strict';
 
@@ -185,30 +185,216 @@ async function svcStart(){
   }
 }
 
+/* ---------- Low-gear shift test ----------
+   Reads block 3083 as fast as the adapter allows and almost nothing else, because the time between replies is what
+   limits how well a shift can be timed. Pedal, load and coolant are read in between, never while a shift is under way.
+   Timing and verdicts are pure functions in core/shifts.js. */
+// Warm shift times (s) from 171 shifts on 17 Dec 2026 (findings.md). 1→2: slowest warm shift was 1.4 s. The others had
+// only a median recorded, so their limits use the same proportion (×1.57) until this car's own history replaces them.
+const WARM_SHIFTS = {'1>2':{typical:0.89, slow:1.40}, '2>3':{typical:0.65, slow:1.02}, '3>4':{typical:0.54, slow:0.85},
+  '4>5':{typical:0.52, slow:0.82}, '3>2':{typical:1.10, slow:1.73}};
+const SHIFT_TARGET = 5, ST_FORMAT = 'crv-shift-test/1', ST_HISTORY = 'crv-shift-history', ST_LAST = 'crv-shift-last';
+const ST_FIELDS = ['ms','turbine','output','speed','atf','volts','pedal','load','coolant'];
+// What the driver should do now, from the oil temperature and the 1→2 shifts captured so far.
+function shiftTestStage({startAtf, atf, cold, warm}){
+  if (atf == null) return {id:'nodata', cls:'ph-grey', msg:'Waiting for gearbox data…'};
+  if (warm >= SHIFT_TARGET && (cold >= SHIFT_TARGET || atf >= 25)) return {id:'done', cls:'ph-green', msg: cold >= 3 ? 'All done. Park safely, then tap Finish.' : 'Warm shifts done. Park safely, then tap Finish.'};
+  if (atf < 25) return cold < SHIFT_TARGET
+    ? {id:'cold', cls:'ph-blue', msg:`Cold shifts: ${cold} of ${SHIFT_TARGET}. From each stop, pull away gently and steadily into 3rd.`}
+    : {id:'coldDone', cls:'ph-amber', msg:'Cold shifts done. Keep driving normally while the oil warms up.'};
+  if (atf < 40) return {id:'warming', cls:'ph-amber', msg:`Oil at ${atf} °C. Keep driving normally until it reaches 40 °C.`};
+  return {id:'warm', cls:'ph-blue', msg:`Warm shifts: ${warm} of ${SHIFT_TARGET}. Pull away the same gentle way as before.${startAtf >= 25 ? ' (Not a cold start.)' : ''}`};
+}
+const stStore = {
+  get(k){ try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch(e){ return null; } },
+  set(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch(e){ return false; } }
+};
+const stPack = samples => samples.map(s => ST_FIELDS.map(k => s[k] ?? null));
+const stUnpack = rows => rows.map(r => Object.fromEntries(ST_FIELDS.map((k,i) => [k, r[i]])));
+let stRun=null, stRunning=false;
+async function stStart(){
+  if (busy) return;
+  audioInit(); stopLive(); busy=true; stRunning=true; setButtons();
+  const run = stRun = {format:ST_FORMAT, tool:`OBD Workshop v${VERSION}`, replay:transport?.kind === 'replay', startedAt:new Date().toISOString(), samples:[], shifts:[], slips:[]};
+  const tracker = makeShiftTracker(ZF9), t0 = Date.now(), extra = {pedal:null, load:null, coolant:null};
+  const parked = ['49','05','04'], moving = ['49','04','49','05'];
+  let n=0, k=0, stage=null, startAtf=null, pedalRest=null, rate='';
+  $('st').classList.remove('hidden'); $('stBig').textContent='—'; $('stList').textContent='No shifts yet.'; keepAwake(true);
+  log('Low-gear shift test started');
+  try {
+    while (stRunning && connected()){
+      const a = await read3083(), ms = lastCmdAt;            // when the request went out: steadier than when the reply was handled
+      if (a){
+        const s = {ms, ...a, ...extra};
+        startAtf ??= a.atf;
+        if (run.samples.length < 40000) run.samples.push(s);
+        const x = tracker.push(s);
+        if (x){ run.shifts.push(x); stShowShifts(run.shifts); }
+      }
+      n++;
+      // One other reading for every five gearbox readings: none while a shift is under way, or likely soon (revs up in 1st or 2nd).
+      const soon = a && tracker.gear() <= 2 && a.output >= 80 && a.turbine > 1200;
+      if (n % 5 === 0 && !tracker.shifting() && !soon){
+        const list = a?.output ? moving : parked, pid = list[k++ % list.length], b = await pid1(pid);
+        if (b && pid === '49'){ const v = Math.round(b[0]*1000/255)/10; pedalRest = Math.min(pedalRest ?? v, v); extra.pedal = Math.round((v-pedalRest)*10)/10; }
+        if (b && pid === '04') extra.load = Math.round(b[0]*100/255);
+        if (b && pid === '05') extra.coolant = b[0]-40;
+      }
+      const m = run.samples; if (n % 10 === 0 && m.length > 20) rate = (20000/(m[m.length-1].ms-m[m.length-21].ms)).toFixed(1);
+      const one2 = run.shifts.filter(x => x.from === 1 && x.to === 2 && x.quality !== 'rough'), count = id => one2.filter(x => shiftBand(x.atf) === id).length;
+      const st = shiftTestStage({startAtf, atf:a ? a.atf : m[m.length-1]?.atf ?? null, cold:count('cold'), warm:count('warm')});
+      if (st.id !== stage){ if (stage && stage !== 'nodata') beep(st.id === 'done' ? 1046 : 660, 200, st.id === 'done' ? 2 : 1); stage = st.id; }
+      $('stPhase').className = 'phase ' + st.cls; $('stPhase').textContent = st.msg;
+      if (a){ $('stGear').textContent = a.output < 80 ? '—' : tracker.gear() ?? '…'; $('stAtf').textContent = a.atf + '°'; $('stVolt').textContent = a.volts.toFixed(1); }
+      $('stRate').textContent = rate || '—';
+      $('stRec').textContent = `● REC ${fmtTime(Date.now()-t0)} · ${run.shifts.length} shifts${run.replay ? ' · REPLAY' : ''}`;
+    }
+  } finally {
+    stRunning=false; busy=false; setButtons(); keepAwake(false); $('st').classList.add('hidden');
+    run.finishedAt = new Date().toISOString(); run.slips = tracker.slips;
+    log(`Low-gear shift test finished · ${run.samples.length} readings, ${run.shifts.length} shifts`);
+    stReport(run);                                           // judged against earlier drives, so before this one joins them
+    if (!run.replay && run.samples.length){
+      if (!stStore.set(ST_LAST, stFile(run))) log('This shift test is too big to keep in the browser: download the file before closing the page');
+      stRemember(run);
+    }
+  }
+}
+function stShowShifts(shifts){
+  const one2 = shifts.filter(x => x.from === 1 && x.to === 2), x = one2[one2.length-1];
+  if (x) $('stBig').textContent = x.dur.toFixed(2);
+  $('stList').textContent = shifts.slice(-5).reverse().map(y => `${y.from}→${y.to} ${y.dur.toFixed(2)} s`).join('   ·   ');
+}
+const stFile = run => ({...run, fields:ST_FIELDS, samples:stPack(run.samples)});
+const stFileText = run => JSON.stringify(stFile(run));
+// Warm and cold shifts from real drives, kept in this browser so later tests are compared with this car's own figures.
+function stRemember(run){
+  const old = (stStore.get(ST_HISTORY) || []).filter(x => x.run !== run.startedAt);
+  const add = run.shifts.filter(x => x.quality !== 'rough' && Math.max(x.from, x.to) <= 5).map(({from,to,dur,atf,quality}) => ({run:run.startedAt, from, to, dur, atf, quality}));
+  stStore.set(ST_HISTORY, [...old, ...add].slice(-3000));
+}
+// 1→2 time against gearbox oil temperature: one dot per shift.
+function stChart(run, history, ref){
+  const now = run.shifts.filter(x => x.from === 1 && x.to === 2 && x.quality !== 'rough' && x.atf != null);
+  const old = history.filter(x => x.from === 1 && x.to === 2 && x.atf != null);
+  if (!now.length) return '';
+  const xs = [...now, ...old].map(x => x.atf), x0 = Math.min(0, ...xs), x1 = Math.max(60, ...xs), y1 = Math.max(1.6, ...[...now, ...old].map(x => x.dur))*1.05;
+  const X = v => (44 + (v-x0)/(x1-x0)*580).toFixed(1), Y = v => (210 - v/y1*190).toFixed(1);
+  const xt = []; for (let v=Math.ceil(x0/20)*20; v<=x1; v+=20) xt.push(v);
+  const yt = []; for (let v=0; v<=y1; v+=y1 > 3 ? 1 : 0.5) yt.push(v);
+  return `<h3>Each 1→2 shift against oil temperature</h3><svg id="stChart" viewBox="0 0 640 250" role="img" aria-label="1 to 2 shift time against gearbox oil temperature" style="width:100%;max-width:760px;display:block;font:13px system-ui">
+${yt.map(v => `<line x1="44" x2="624" y1="${Y(v)}" y2="${Y(v)}" stroke="#2a3a47"/><text x="36" y="${+Y(v)+4}" text-anchor="end" fill="#a9bac5">${v.toFixed(1)}</text>`).join('')}
+${xt.map(v => `<text x="${X(v)}" y="228" text-anchor="middle" fill="#a9bac5">${v}</text>`).join('')}
+<text x="624" y="246" text-anchor="end" fill="#a9bac5">Gearbox oil, °C</text><text x="4" y="12" fill="#a9bac5">Seconds</text>
+${ref ? `<line x1="44" x2="624" y1="${Y(ref.slow)}" y2="${Y(ref.slow)}" stroke="#a9bac5" stroke-dasharray="5 4"/><text x="624" y="${+Y(ref.slow)+16}" text-anchor="end" fill="#edf4f7">Slow above ${ref.slow.toFixed(2)} s</text>` : ''}
+${old.map(x => `<circle cx="${X(x.atf)}" cy="${Y(x.dur)}" r="4" fill="none" stroke="#8a9ba6" stroke-width="1.5"/>`).join('')}
+${now.map(x => `<circle cx="${X(x.atf)}" cy="${Y(x.dur)}" r="5" fill="#85bdff" stroke="#17232e" stroke-width="2"/><circle cx="${X(x.atf)}" cy="${Y(x.dur)}" r="14" fill="transparent" data-shift="${run.shifts.indexOf(x)}"><title>${stDescribe(x)}</title></circle>`).join('')}
+</svg><p class="small"><span style="color:#85bdff">●</span> this drive${old.length ? ' &nbsp; ○ earlier drives' : ''}. Tap a dot for its details.</p><p id="stPick" class="small"></p>`;
+}
+const stDescribe = x => `${x.from}→${x.to}: ${x.dur.toFixed(2)} s (at least ${x.min.toFixed(2)} s)${x.slide != null ? `, ratio slide ${x.slide.toFixed(2)} s` : ''}, flare ${x.flare} rpm, shifted at ${x.shiftRpm} rpm and ${x.speed ?? '?'} km/h, oil ${x.atf ?? '?'} °C${x.pedal != null ? `, pedal ${Math.round(x.pedal)} %` : ''}${x.quality === 'rough' ? ' — timing rough, not used' : ''}`;
+function stReport(run){
+  stRun = run;
+  const history = (stStore.get(ST_HISTORY) || []).filter(x => x.run !== run.startedAt);
+  const sum = summariseShifts(run.shifts, history, WARM_SHIFTS), row12 = sum.find(r => r.from === 1 && r.to === 2);
+  const f = v => v == null ? '—' : v.toFixed(2), atfs = run.samples.map(s => s.atf).filter(Number.isFinite);
+  const lines = run.shifts.length ? judgeShift(sum, 1, 2) : [{level:'na', text:'No gear changes were recorded. Drive with the test running, then tap Finish.'}];
+  for (const r of sum) if (r.slow && !(r.from === 1 && r.to === 2)) lines.push({level:'warn', text:`${r.from}→${r.to}: ${r.slow} of ${r.all.n} took longer than ${r.ref.slow.toFixed(2)} s (slowest ${f(r.all.worst)} s).`});
+  if (run.slips.length) lines.push({level:'warn', text:`${run.slips.length} time${run.slips.length === 1 ? '' : 's'} a low gear let go and came back without changing (longest ${Math.max(...run.slips.map(x => x.dur)).toFixed(1)} s). Can be a cancelled shift.`});
+  const volts = run.samples.filter(s => s.output > 100 && s.volts > 0).map(s => s.volts), low = volts.filter(v => v < 12.8).length;
+  if (volts.length) lines.push({level: low > volts.length*0.05 ? 'warn' : 'ok', text:`Voltage while moving: typically ${median(volts).toFixed(1)} V, lowest ${Math.min(...volts).toFixed(1)} V${low ? `, under 12.8 V for ${Math.max(1, Math.round(low/volts.length*100))} % of the drive` : ''}.`});
+  const mark = {ok:'✓', warn:'!', bad:'!!', na:'·'};
+  const cell = s => s.n ? `${f(s.dur)} s <span class="na">×${s.n}</span>` : '—';
+  const slowest = run.shifts.filter(x => x.quality !== 'rough' && x.to > x.from && x.to <= 5).sort((a,b) => b.dur-a.dur).slice(0,5);
+  $('stOut').innerHTML = `<h3>Result · ${esc(new Date(run.startedAt).toLocaleString('en-IE'))}${run.replay ? ' · REPLAY, not a live car' : ''}</h3>
+<p class="small">${run.shifts.length} shifts${atfs.length ? `, gearbox oil ${atfs[0]} → ${atfs[atfs.length-1]} °C` : ''}.</p>
+<div class="code-list">${lines.map(l => `<div class="code"><span class="${l.level}">${mark[l.level]}</span> ${esc(l.text)}</div>`).join('')}</div>
+${stChart(run, history, row12?.ref)}
+${sum.length ? `<h3>Typical time by oil temperature</h3><div class="tablewrap"><table><thead><tr><th>Shift</th><th>Under 25 °C</th><th>25–39 °C</th><th>40 °C and over</th><th>Slowest</th><th>Slide</th><th>Flare</th><th>Pull kept</th><th>Normal warm</th></tr></thead><tbody>${
+  sum.map(r => `<tr><th>${r.from}→${r.to}</th><td>${cell(r.bands.cold)}</td><td>${cell(r.bands.warming)}</td><td>${cell(r.bands.warm)}</td><td>${f(r.all.worst)} s</td><td>${f(r.all.slide)} s</td><td>${r.all.flare == null ? '—' : Math.round(r.all.flare)+' rpm'}</td><td>${r.all.pull == null ? '—' : Math.round(r.all.pull*100)+' %'}</td><td>${r.ref ? f(r.ref.typical)+' s' : 'not known'}</td></tr>`).join('')}</tbody></table></div>
+<details class="small"><summary>What the columns mean</summary><p><b>Time</b> runs from the last reading in the old gear to the first in the new one, the same way as findings.md, so it can read slightly long but never short. <b>×</b> is the number of shifts. <b>Slide</b> is how long the ratio itself takes to move across (10 % to 90 %), worked out between readings. <b>Flare</b> is how far the revs rise above the old gear: over 150 rpm suggests slip. <b>Pull kept</b> is acceleration through the shift compared with just before it. <b>Normal warm</b> comes from your own earlier warm tests once there are ${SHIFT_HISTORY_MIN} of that shift, and from the 17 Dec 2026 drive until then; for shifts other than 1→2 the slow limit is an estimate until your own figures replace it.</p></details>` : ''}
+${slowest.length ? `<h3>Slowest upshifts</h3><div class="code-list">${slowest.map(x => `<div class="code small">${esc(stDescribe(x))}</div>`).join('')}</div>` : ''}`;
+  $('stDl').classList.toggle('hidden', !run.samples.length);
+  $('stKeep').classList.add('hidden');
+}
+// A shift test file, or a drive dashboard trip CSV that has the shaft speeds: analysed again with the current rules.
+function stParseFile(text){
+  let samples = null, run = null;
+  try { const j = JSON.parse(text); if (j?.format === ST_FORMAT && Array.isArray(j.samples)){ samples = stUnpack(j.samples); run = j; } } catch(e){ samples = samplesFromTripCsv(text); }
+  if (!samples?.length) return null;
+  const {shifts, slips} = analyseShifts(samples, ZF9), iso = i => new Date(samples[i].ms).toISOString();
+  return {format:ST_FORMAT, tool:run?.tool || 'trip CSV', replay:!!run?.replay, startedAt:run?.startedAt || iso(0), finishedAt:run?.finishedAt || iso(samples.length-1), samples, shifts, slips};
+}
+function stOpenFile(file){
+  const fr = new FileReader();
+  fr.onload = () => {
+    const run = stParseFile(String(fr.result));
+    if (!run){ $('stOut').innerHTML = '<div class="empty">That file has no gearbox shaft speeds. Choose a shift test file (crv-shift-test-….json) or a trip CSV (crv-trip-….csv) saved by this page.</div>'; return; }
+    stReport(run); log(`Analysed ${file.name}: ${run.shifts.length} shifts`);
+    $('stKeep').classList.toggle('hidden', run.replay || (stStore.get(ST_HISTORY) || []).some(x => x.run === run.startedAt));
+  };
+  fr.readAsText(file);
+}
+
 const cardsHtml = `
-<section class="card"><h2>ATF service mode <span class="newtag">NEW</span></h2>
-<p class="small">For the 9-speed (ZF 9HP48) fluid change. Fluid: <b>Honda ATF-Type 3.1 (08263-999-01HE)</b> or <b>ZF LifeguardFluid 9 (AA01.500.001)</b> — both listed for the 9HP48 in ZF TE-ML 11. No additives.</p>
-<h3>1 · Validate the ATF reading (once, cold)</h3>
-<p class="small">After the car has stood for at least 6 hours, connect, start the engine and run this within the first minute. Gearbox oil, coolant and intake air should all read close to the outside temperature. If they agree, the ATF value is trustworthy for setting the level.</p>
+<section class="card" id="jobShift"><h2>Low-gear shift test</h2>
+<p class="small">Times every gear change, cold and then warm, to answer one question: is the 1→2 shift slow, and why? Allow 20 to 30 minutes of ordinary driving.</p>
+<ol class="steps">
+<li><b>Leave the car standing overnight</b>, or for at least 6 hours. The first few minutes are what matter.</li>
+<li><b>Before starting off:</b> mount the tablet, start the engine, connect (top of this page) and tap <b>Start shift test</b>. Check that <b>Gearbox oil</b> on the test screen reads under 25 °C.
+<div class="row"><button id="stStart" class="btn primary" disabled>Start shift test</button></div></li>
+<li><b>Select D and drive.</b> From each stop, pull away with a gentle, steady pedal until the car is in 3rd. Five cold 1→2 shifts are enough. Do not touch the tablet: it counts for you and beeps when the stage changes.</li>
+<li><b>Keep driving normally</b> until the oil reaches 40 °C, then pull away the same gentle way five more times. These are the warm comparison.</li>
+<li><b>Park, then tap Finish.</b> The result appears below.</li>
+<li><b>Tap Download shift test file.</b> It is saved in the tablet's Downloads folder; attach it in your Claude project chat.
+<div class="row"><button id="stDl" class="btn primary hidden">Download shift test file</button></div></li>
+</ol>
+<div id="stOut" style="margin-top:12px" aria-live="polite"></div>
+<details class="small"><summary>Analyse a drive you already saved</summary><p>Choose an earlier shift test file or trip CSV. No car or adapter needed. A trip CSV recorded with Shift focus on gives the best timing.</p>
+<div class="row"><label class="btn">Choose a file…<input id="stFile" type="file" accept=".json,.csv,application/json,text/csv" class="hidden"></label><button id="stKeep" class="btn hidden">Use this drive for future comparisons</button></div></details>
+</section>
+
+<section class="card" id="jobAtf"><h2>Gearbox oil: check and level</h2>
+<p class="small">Only needed when changing the gearbox oil. Fluid: <b>Honda ATF-Type 3.1 (08263-999-01HE)</b> or <b>ZF LifeguardFluid 9 (AA01.500.001)</b>, both listed for the 9HP48 in ZF TE-ML 11. No additives.</p>
+<h3>Part 1: check the temperature reading (once)</h3>
+<ol class="steps">
+<li>Leave the car standing for at least 6 hours.</li>
+<li>Start the engine, connect, and within the first minute tap <b>Run cold-start check</b>.</li>
+<li>Gearbox oil, coolant and intake air should agree. If they do, the oil temperature can be trusted for part 2.</li>
+</ol>
 <div class="row"><button id="coldCheck" class="btn" disabled>Run cold-start check</button></div>
 <div id="coldOut" class="code-list" style="margin-top:10px"></div>
-<h3>2 · Guided level check</h3>
-<p class="small">Car level on stands or a lift, in <b>P</b>, engine running, helper available. The guide follows Honda's 9-speed procedure: wait for 32&nbsp;°C, blip to 2,000&nbsp;rpm for ~5&nbsp;s, then remove the level plug inside the <b>40–46&nbsp;°C</b> window (ideal 40&nbsp;°C) with the engine running. Above 46&nbsp;°C: refit, switch off, cool, restart. Beeps and vibrates at each stage.</p>
+<h3>Part 2: set the oil level (with a helper)</h3>
+<ol class="steps">
+<li>Raise the car so that it is <b>level</b>, on stands or a lift. Select <b>P</b>, engine running.</li>
+<li>Tap <b>Start level-check guide</b> and wait for the oil to reach <b>32&nbsp;°C</b>.</li>
+<li>When told, hold 2,000&nbsp;rpm for about 5 seconds.</li>
+<li>Between <b>40 and 46&nbsp;°C</b> (40 is ideal), with the engine still running, remove the level plug. Refit it when the oil just drips.</li>
+<li>Above 46&nbsp;°C: refit the plug, switch off, let it cool and start the guide again.</li>
+</ol>
 <div class="row"><button id="svcStart" class="btn primary" disabled>Start level-check guide</button><button id="svcDl" class="btn hidden">Download last service record</button></div>
 </section>
 
 <section class="card"><div class="diagline"><h2 style="margin:0">Gearbox live (Honda data)</h2><div class="row"><button id="gbLive" class="btn" disabled>Start gearbox readings</button><button id="gbStop" class="btn hidden">Stop</button></div></div>
-<p class="small">Decoded from Honda data blocks 22&nbsp;3083 and 22&nbsp;3087 in the gearbox ECU. Gear is worked out from the turbine÷output shaft speeds, which match the ZF 9-speed ratios (4.70, 2.84, 1.91, 1.38, 1.00, 0.81 …) — confirmed on two drives. ATF temperature is a strong candidate: it rose steadily from 46 to 60&nbsp;°C over a 12-minute drive.</p>
+<p class="small">Gear, gearbox oil temperature and shaft speeds as they happen. Useful for a quick look while parked or as a passenger; to time gear changes use the <b>Low-gear shift test</b>.</p>
 <div class="metrics">
 <div class="metric"><div class="label">Gear</div><div class="value"><span id="gbGear">—</span></div><div id="gbGearNote" class="small">Waiting</div></div>
-<div class="metric"><div class="label">ATF temperature</div><div class="value"><span id="gbAtf">—</span> <span class="unit">°C</span></div><div id="gbAtfNote" class="small">Candidate value</div></div>
+<div class="metric"><div class="label">ATF temperature</div><div class="value"><span id="gbAtf">—</span> <span class="unit">°C</span></div><div id="gbAtfNote" class="small">Waiting</div></div>
 <div class="metric"><div class="label">Ratio</div><div class="value"><span id="gbRatio">—</span></div><div id="gbRatioNote" class="small">Turbine ÷ output</div></div>
 <div class="metric"><div class="label">Turbine (input)</div><div class="value"><span id="gbTurb">—</span> <span class="unit">rpm</span></div><div class="small">After torque converter</div></div>
 <div class="metric"><div class="label">Output shaft</div><div class="value"><span id="gbOut">—</span> <span class="unit">rpm</span></div><div class="small">To the wheels</div></div>
 <div class="metric"><div class="label">Road speed</div><div class="value"><span id="gbSpd">—</span> <span class="unit">km/h</span></div><div id="gbVolt" class="small">—</div></div>
 </div></section>`;
+const jobsHtml = `<a class="job" href="#jobShift"><b>Time the slow low-gear shifts</b><span>From a cold start, 20–30 min drive</span></a>
+<a class="job" href="#jobAtf"><b>Check or set the gearbox oil level</b><span>Car raised and level, with a helper</span></a>`;
 const overlaysHtml = `
-<div id="svc" class="overlay hidden">
+<div id="st" class="overlay hidden">
+ <div class="otop"><span class="live-dot"></span><span class="tt">Low-gear shift test</span><span id="stRec" class="small"></span><button id="stExit" class="btn">Finish</button></div>
+ <div id="stPhase" class="phase ph-grey">Waiting for gearbox data…</div>
+ <div class="big-temp"><span id="stBig">—</span><span style="font-size:.3em;color:var(--muted)"> s</span></div>
+ <div class="small" style="text-align:center;font-size:16px">Last 1→2 shift</div>
+ <div id="stList" class="phase ph-grey" style="font-weight:600">No shifts yet.</div>
+ <div class="svc-foot" style="margin-top:auto"><div>Gear<b id="stGear">—</b></div><div>Gearbox oil<b id="stAtf">—</b></div><div>Voltage<b id="stVolt">—</b></div><div>Readings per second<b id="stRate">—</b></div></div>
+</div><div id="svc" class="overlay hidden">
  <div class="otop"><span class="live-dot"></span><span class="tt">ATF level check · 9-speed</span><button id="svcExit" class="btn">Finish</button></div>
  <div class="big-temp"><span id="svT">—</span><span style="font-size:.3em;color:var(--muted)">°C ATF</span></div>
  <div class="tbar"><div class="win" style="left:50%;width:15%"></div><div id="svMark" class="mark" style="left:0"></div></div>
@@ -248,8 +434,8 @@ registerProfile({
 <option value="22:4000:40FF">✓ 22 · 4000–40FF (nothing found)</option>
 </optgroup>`,
   discoveryNote: '<b>Status:</b> all likely ranges are now swept. Over broadcast read requests this car exposes engine block 300D and gearbox blocks 3080–309F only.',
-  cardsHtml, overlaysHtml,
-  buttons: ['gbLive','coldCheck','svcStart'],
+  jobsHtml, cardsHtml, overlaysHtml,
+  buttons: ['stStart','gbLive','coldCheck','svcStart'],
   // Drive dashboard: tiles and trip CSV columns as recorded since v0.11 (tests/fixtures/crv-drive-v0.13.json).
   // Trip CSV: t,speed,gear,rpm,coolant,atf,boost_bar,volts,load,rail_bar,turbine,output
   dashboard: {
@@ -260,6 +446,13 @@ registerProfile({
     sample: async () => { const a = await read3083(); return a ? {speed:a.speed, gear:gearOf(a), atf:a.atf, volts:a.volts, turbine:a.turbine, output:a.output} : null; }
   },
   init(){
+    $('stStart').addEventListener('click', stStart);
+    $('stExit').addEventListener('click', () => { stRunning = false; });
+    $('stDl').addEventListener('click', () => stRun && download(`crv-shift-test-${stRun.startedAt.replace(/:/g,'-').slice(0,19)}.json`, stFileText(stRun)));
+    $('stFile').addEventListener('change', e => { const f = e.target.files[0]; if (f) stOpenFile(f); e.target.value=''; });
+    $('stKeep').addEventListener('click', () => { stRemember(stRun); $('stKeep').classList.add('hidden'); log('Drive added to the shift comparison history'); });
+    $('stOut').addEventListener('click', e => { const i = e.target?.dataset?.shift; if (i != null && stRun?.shifts[i]) $('stPick').textContent = stDescribe(stRun.shifts[i]); });
+    const kept = stStore.get(ST_LAST), keptRun = kept && stParseFile(JSON.stringify(kept)); if (keptRun) stReport(keptRun);
     $('gbLive').addEventListener('click', gbStart);
     $('gbStop').addEventListener('click', () => { gbReading = false; });
     $('coldCheck').addEventListener('click', coldCheck);
@@ -269,10 +462,10 @@ registerProfile({
     $('svRestart').addEventListener('click', () => { if (svcRec){ svcRec.blipDone = false; svcEvent('Guide restarted'); } });
     document.querySelectorAll('#svc [data-ev]').forEach(b => b.addEventListener('click', () => svcEvent(b.dataset.ev)));
     $('svcDl').addEventListener('click', () => svcRec && download(`crv-atf-service-${stamp()}.json`, JSON.stringify(svcRec, null, 2)));
-    document.addEventListener('visibilitychange', () => { if (!document.hidden && svcRunning) keepAwake(true); });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && (svcRunning || stRunning)) keepAwake(true); });
     showValidation(loadValidation());
   },
-  stop(){ gbReading = false; svcRunning = false; },
-  parsers: {ZF9, parseGb3083, parseGb3087, gearOf, svcPhaseOf, makeShiftDetector}
+  stop(){ gbReading = false; svcRunning = false; stRunning = false; },
+  parsers: {ZF9, parseGb3083, parseGb3087, gearOf, svcPhaseOf, makeShiftDetector, WARM_SHIFTS, shiftTestStage, stParseFile}
 });
 })();

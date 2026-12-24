@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#101923">
-<title>OBD Workshop v0.15</title>
+<title>OBD Workshop v0.16</title>
 <style>
 :root{color-scheme:dark;--bg:#101923;--panel:#192532;--panel2:#202f3d;--line:#344655;--text:#edf4f7;--muted:#a9bac5;--green:#63d7a4;--amber:#f2bd61;--red:#ff7f79;--blue:#85bdff}
 *{box-sizing:border-box}
@@ -77,20 +77,85 @@ body{margin:0;background:radial-gradient(ellipse at 10% 0%,#1e3341 0,transparent
 .newtag{display:inline-block;background:var(--amber);color:#2a1d05;font-size:11px;font-weight:800;letter-spacing:.06em;border-radius:6px;padding:2px 7px;margin-left:8px;vertical-align:middle}
 label.small{display:flex;gap:9px;align-items:flex-start;margin:10px 0}
 @media(max-width:600px){.wrap{padding:18px 13px 36px}.connect{align-items:flex-start;flex-direction:column}.btn{width:100%}.badge{display:none}.card{padding:15px}.metrics{grid-template-columns:1fr 1fr;gap:9px}.metric{padding:13px}.mon{grid-template-columns:1fr}}
+.steps{list-style:none;counter-reset:s;margin:12px 0;padding:0;display:grid;gap:10px;max-width:70ch}
+.steps>li{counter-increment:s;position:relative;padding:3px 0 0 42px;min-height:30px}
+.steps>li::before{content:counter(s);position:absolute;left:0;top:0;width:30px;height:30px;border-radius:50%;background:#111b24;border:1px solid var(--green);color:var(--green);font-weight:800;font-size:14px;display:grid;place-items:center}
+.steps .row{margin-top:8px}
+.jobs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.job{display:block;background:#111b24;border:1px solid var(--line);border-radius:12px;padding:13px 15px;color:var(--text);text-decoration:none}
+.job b,.job span{display:block}.job span{color:var(--muted);font-size:13px;margin-top:2px}
+.btn:focus-visible,.job:focus-visible,summary:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+label.btn:focus-within{outline:3px solid var(--blue);outline-offset:2px}
+summary{cursor:pointer;padding:11px 0;font-weight:700;color:var(--text)}
+details.card>summary{font-size:17px;padding:2px 0}
+.tablewrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:8px 12px 8px 0;border-bottom:1px solid var(--line);white-space:nowrap}thead th{color:var(--muted);font-size:12px}
+section[id],details[id]{scroll-margin-top:12px}
+@media(max-width:600px){.jobs{grid-template-columns:1fr}}
 .replaytag{color:var(--amber)}
 </style>
 </head>
 <body><main class="wrap">
-<header class="top"><div><div class="eyebrow">Personal diagnostic prototype · v0.15</div><h1 class="title">OBD Workshop</h1><div class="subtitle">Read-only diagnostics for my cars. Standard OBD data works on any car; each vehicle profile adds that car's own decoded data and tools. Current car: <b id="carName">—</b></div></div><div class="badge">Android · Chrome · BLE</div></header>
+<header class="top"><div><div class="eyebrow">Personal diagnostic prototype · v0.16</div><h1 class="title">OBD Workshop</h1><div class="subtitle">Read-only diagnostics for my cars. Current car: <b id="carName">—</b></div></div><div class="badge">Android · Chrome · BLE</div></header>
 
-<div class="notice"><strong>Scope:</strong> Read-only. Standard OBD-II services (01, 02, 03, 06, 07, 09, 0A) plus manufacturer read requests (21, 22) only. Nothing is written, no diagnostic sessions are opened, no tests are run and code clearing is deliberately not included.</div>
+<div class="notice">This page only reads from the car. It cannot clear codes, change settings or run tests.</div>
 
-<section class="card"><div class="connect"><div class="state"><span id="dot" class="dot"></span><div><strong id="status">Not connected</strong><div id="deviceName" class="small">Vgate iCar Pro / OBDLink</div></div></div><div class="row"><button id="connect" class="btn">Connect via BLE</button><button id="connectSerial" class="btn primary">Connect via paired Bluetooth</button><button id="connectAll" class="btn">BLE: show all devices</button><button id="disconnect" class="btn hidden">Disconnect</button></div></div>
-<div class="row" style="margin-top:10px;align-items:center"><label class="small" for="profileSel">Vehicle profile</label><select id="profileSel" class="btn" style="flex:1;min-width:220px"></select></div>
-<div id="addrMode" class="small" style="margin-top:10px"></div><div class="small" style="margin-top:6px"><b>Vgate iCar Pro:</b> pair <b>CBT.</b> in the tablet's Bluetooth settings (PIN 1234 or 0000), close Car Scanner, then tap <b>Connect via paired Bluetooth</b>. The adapter only talks to one app at a time.</div>
-<div id="replayBox" class="small" style="margin-top:10px;border-top:1px solid var(--line);padding-top:10px"><b class="replaytag">Replay (no car needed):</b> plays back a recorded session so changes can be tried safely. <div class="row" style="margin-top:6px"><span id="replayList" style="display:contents"></span><label class="btn">Replay a saved session…<input id="replayFile" type="file" accept=".json,application/json" class="hidden"></label></div></div></section>
+<section class="card" id="start"><div class="connect"><div class="state"><span id="dot" class="dot"></span><div role="status"><strong id="status">Not connected</strong><div id="deviceName" class="small">Vgate iCar Pro / OBDLink</div></div></div><button id="disconnect" class="btn hidden">Disconnect</button></div>
+<div id="connectHelp"><h2 style="margin-top:16px">Connect to the car</h2>
+<ol class="steps">
+<li><b>Plug the adapter</b> into the car's OBD socket, under the dashboard on the driver's side.</li>
+<li><b>Switch the ignition on.</b> The dashboard lights up; the engine can be off or running.</li>
+<li><b>First time only:</b> open the tablet's Settings, then Bluetooth, and pair <b>CBT.</b> (PIN 1234 or 0000).</li>
+<li><b>Close Car Scanner</b> and any other car app. The adapter talks to one app at a time.</li>
+<li>Tap <b>Connect</b> and choose <b>CBT.</b> if asked. Wait for “Connected · ready”; it can take 15 seconds.
+<div class="row"><button id="connectSerial" class="btn primary">Connect</button></div></li>
+</ol>
+<details class="small"><summary>It will not connect, or I have a different adapter</summary>
+<p>Unplug the adapter, wait 10 seconds, plug it back in and tap Connect again. Check that the ignition is on.</p>
+<p>Bluetooth LE adapters, such as the OBDLink CX, do not need pairing. Use these buttons instead:</p>
+<div class="row"><button id="connect" class="btn">Connect via BLE</button><button id="connectAll" class="btn">BLE: show all devices</button></div></details></div>
+<div id="addrMode" class="small" style="margin-top:10px"></div>
+<div class="row" style="margin-top:10px"><label class="small" for="profileSel" style="margin:0;align-items:center">Car</label><select id="profileSel" class="btn" style="flex:1;min-width:220px"></select></div></section>
 
-<section class="card"><h2>Live engine data</h2>
+<section class="card"><h2>Choose what to do</h2>
+<p id="jobsHint" class="small">Connect first, then tap a job to go to its steps. Jobs made for your car appear once it is recognised.</p>
+<div class="jobs"><span id="profileJobs" style="display:contents"></span>
+<a class="job" href="#jobHealth"><b>Check the car's health</b><span>Parked, engine running, about 5 min</span></a>
+<a class="job" href="#jobDrive"><b>Record a drive</b><span>Tablet mounted, any length</span></a>
+<a class="job" href="#jobLive"><b>Glance at engine, coolant and battery</b><span>Parked, 1 min</span></a></div></section>
+
+<section class="card" id="jobHealth"><h2>Health check</h2>
+<p class="small">Park outdoors with the handbrake on, the gearbox in P or neutral, and the engine running.</p>
+<ol class="steps">
+<li><b>Scan for fault codes.</b> Any code shown is a detected condition, not proof that a part has failed.
+<div class="row"><button id="scan" class="btn" disabled>Scan all modules</button></div>
+<div id="codes" class="empty" style="margin-top:10px">Connect to scan.</div></li>
+<li><b>Read the readiness monitors.</b> These are the car's own emissions self-tests. All should be complete before an NCT.
+<div class="row"><button id="ready" class="btn" disabled>Read readiness</button></div>
+<div id="readiness" class="empty" style="margin-top:10px">Connect to read.</div></li>
+<li><b>Run the full survey</b> and leave the car alone while it runs: one to three minutes.
+<label class="small"><input id="surveyGearbox" type="checkbox" checked style="margin-top:4px"><span>Include the gearbox and other modules, not just the engine.</span></label>
+<label class="small"><input id="includeIdentity" type="checkbox" checked style="margin-top:4px"><span>Include the VIN and software IDs. The file then identifies your car, so keep it private.</span></label>
+<div class="row"><button id="survey" class="btn primary" disabled>Run full survey</button></div>
+<div id="surveyStatus" class="small" style="margin-top:10px">Connect first.</div>
+<div id="surveySummary" class="code-list" style="margin-top:10px"></div></li>
+<li><b>Save the result.</b> When the survey ends, tap <b>Download survey log</b>. It is saved in the tablet's Downloads folder; attach it in your Claude project chat.
+<div class="row"><button id="download" class="btn primary hidden">Download survey log</button></div></li>
+</ol></section>
+
+<div id="profileCards"></div>
+
+<section class="card" id="jobDrive"><h2>Record a drive</h2>
+<p class="small">A full-screen dashboard with speed, gear, temperatures and battery voltage. It warns you if something is wrong and records the whole trip.</p>
+<ol class="steps">
+<li><b>Before moving off,</b> mount the tablet, connect and tap <b>Open drive dashboard</b>. The screen stays on by itself.
+<div class="row"><button id="openDrive" class="btn primary" disabled>Open drive dashboard</button></div></li>
+<li><b>Drive.</b> Do not touch the tablet while moving.</li>
+<li><b>Park, then tap Save trip CSV,</b> top right on the dashboard. Save before you tap Exit.</li>
+<li><b>Attach the file</b> from the tablet's Downloads folder in your Claude project chat.</li>
+</ol></section>
+
+<section class="card" id="jobLive"><h2>Engine, coolant and battery now</h2>
 <div class="metrics">
 <div class="metric"><div class="label">Engine speed</div><div class="value"><span id="rpm">—</span> <span class="unit">rpm</span></div><div id="rpmNote" class="small">Waiting for connection</div></div>
 <div class="metric"><div class="label">Coolant</div><div class="value"><span id="temp">—</span> <span class="unit">°C</span></div><div id="tempNote" class="small">Waiting for connection</div></div>
@@ -98,27 +163,9 @@ label.small{display:flex;gap:9px;align-items:flex-start;margin:10px 0}
 </div>
 <div class="row" style="margin-top:14px"><button id="live" class="btn" disabled>Start live readings</button><button id="stop" class="btn hidden">Stop readings</button></div></section>
 
-<section class="card"><div class="diagline"><h2 style="margin:0">Drive dashboard <span class="newtag">NEW</span></h2><button id="openDrive" class="btn primary" disabled>Open drive dashboard</button></div>
-<p class="small">Full-screen, glance-only view for a mounted tablet: speed, gear, RPM, coolant, ATF, boost, battery, load and fuel-rail pressure, with warnings. Keeps the screen awake and records the trip; save it as CSV when you stop. Set up before you move off — no tapping while driving.</p></section>
-<div id="profileCards"></div>
-
-<section class="card"><div class="diagline"><h2 style="margin:0">Fault codes</h2><button id="scan" class="btn" disabled>Scan all modules</button></div>
-<p class="small">Reads stored (03), pending (07) and permanent (0A) codes from each ECU. Permanent codes can only be cleared by the ECU itself after the fault's monitor passes, and they matter for the NCT. A code indicates a detected condition, not automatically a failed part.</p>
-<div id="codes" class="empty">Connect to scan.</div></section>
-
-<section class="card"><div class="diagline"><h2 style="margin:0">Readiness monitors</h2><button id="ready" class="btn" disabled>Read readiness</button></div>
-<p class="small">Decodes service 01 PID 01 from the engine ECU: MIL status, code count, and whether each emissions monitor has completed since codes were last cleared or the battery was disconnected.</p>
-<div id="readiness" class="empty">Connect to read.</div></section>
-
-<section class="card"><h2>Capability survey</h2>
-<p class="small">Read-only survey of the adapter and each ECU: supported live-data PIDs with decoded current values, freeze frame, on-board monitor tests (06), vehicle information (09) and all three code states.</p>
-<label class="small"><input id="surveyGearbox" type="checkbox" checked style="margin-top:4px"><span>Include the other modules that answer, not just the engine.</span></label>
-<label class="small"><input id="includeIdentity" type="checkbox" checked style="margin-top:4px"><span>Include VIN, calibration IDs and CVNs. The downloaded log will identify your vehicle if this is ticked.</span></label>
-<div class="row"><button id="survey" class="btn" disabled>Run read-only survey</button><button id="download" class="btn hidden">Download survey log</button></div>
-<div id="surveyStatus" class="small" style="margin-top:10px">Connect first. With the other modules included the survey takes one to three minutes.</div>
-<div id="surveySummary" class="code-list" style="margin-top:10px"></div></section>
-
-<section class="card"><h2>Manufacturer data discovery</h2>
+<details class="card" id="advanced"><summary>Advanced: replay, data discovery and connection log</summary>
+<div id="replayBox"><h3>Replay (no car needed)</h3><p class="small"><b class="replaytag">Not a live car.</b> Plays back a recorded session, to try the page out or test a change.</p><div class="row"><span id="replayList" style="display:contents"></span><label class="btn">Replay a saved session…<input id="replayFile" type="file" accept=".json,application/json" class="hidden"></label></div></div>
+<h2 style="margin-top:24px">Manufacturer data discovery</h2>
 <p class="small">Looks for manufacturer-specific data using <b>read requests only</b>: service 22 (read data by identifier) and service 21 (read data by local identifier). Nothing is written, no diagnostic sessions are opened and no tests are run. Requests are broadcast; every module that answers is recorded separately.</p>
 <h3>1 · Identification probe</h3>
 <p class="small">Asks each module for its standard UDS identity records (part number, software version, serial, VIN). If modules other than the engine answer, manufacturer data can be reached with this adapter.</p>
@@ -141,11 +188,10 @@ label.small{display:flex;gap:9px;align-items:flex-start;margin:10px 0}
 <p class="small">Send a single request. Only read-only commands are accepted: 01/02/06/09 with a PID, 03, 07, 0A, 21xx, 22xxxx, and ATI, ATRV, ATDP, ATDPN, AT@1.</p>
 <div class="row"><input id="cin" class="btn" placeholder="e.g. 22F190" style="flex:1;min-width:160px;text-align:left" autocapitalize="characters"><button id="csend" class="btn" disabled>Send</button></div>
 <div id="cout" class="log" style="height:110px;margin-top:10px"></div>
-</section>
 
-
-<section class="card"><div class="diagline"><h2 style="margin:0">Connection log</h2><button id="saveSession" class="btn">Save session for replay</button></div><div id="log" class="log">Ready. Open this page over HTTPS in Chrome on Android and connect to the adapter, or try a replay.</div>
-<p class="small">“Save session for replay” stores every request and reply from this visit (VIN masked after 6 characters, serial numbers removed) so it can be replayed later without the car.</p></section>
+<div class="diagline" style="margin-top:24px"><h2 style="margin:0">Connection log</h2><button id="saveSession" class="btn">Save session for replay</button></div><div id="log" class="log" style="margin-top:10px">Ready.</div>
+<p class="small">“Save session for replay” stores every request and reply from this visit, with its time (VIN masked after 6 characters, serial numbers removed).</p>
+</details>
 <div class="foot">Runs entirely in the browser. Web Bluetooth needs Chrome on Android (or desktop Chrome) and a secure (HTTPS) page.</div>
 </main>
 
@@ -171,6 +217,7 @@ label.small{display:flex;gap:9px;align-items:flex-start;margin:10px 0}
 <script src="core/replay.js"></script>
 <script src="core/transport.js"></script>
 <script src="core/profiles.js"></script>
+<script src="core/shifts.js"></script>
 <script src="profiles/generic.js"></script>
 <script src="profiles/honda-crv-2015-diesel.js"></script>
 <script src="profiles/mini-f55-2021-b38-petrol.js"></script>

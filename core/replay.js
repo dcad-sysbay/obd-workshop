@@ -1,6 +1,7 @@
 /* OBD Workshop — replay responder. Pure: no DOM, no timers, no state outside the responder it returns.
    A replay file (format obd-replay/1) maps each request to the raw replies recorded for it:
-     {format, createdAt, note, profile, stepMs?, responses: {'0100': ['18DAF110064100…'], …}}
+     {format, createdAt, note, profile, stepMs?, responses: {'0100': ['18DAF110064100…'], …}, times?: {'0100': [ms, …], …}}
+   (times: when each reply came, ms since the first request; for analysis only, playback ignores it)
    makeReplayResponder(rep) returns cmd => reply. connectReplay() in core/transport.js wraps it as a pretend
    adapter, and tests/replay.test.js drives it headless, so recorded sessions can test the tool without the car.
 
