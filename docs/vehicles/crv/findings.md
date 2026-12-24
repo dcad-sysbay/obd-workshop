@@ -39,7 +39,7 @@ Actions: smart-charge the battery; check the sensor plug/clamp and that no earth
 
 ## Open questions / ideas
 
-- Cold-start 1→2 capture (above).
+- Cold-start 1→2 capture (above): use the page's **Low-gear shift test** (v0.16) from a cold start.
 - Decode gearbox blocks 3085/3086 (likely clutch pressures).
 - Identify remaining engine 300D bytes.
 - With an OBDLink adapter: passive CAN bus monitor; opt-in extended-session read (engine off).

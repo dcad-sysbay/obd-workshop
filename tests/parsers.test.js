@@ -12,11 +12,12 @@ const load = f => vm.runInContext(fs.readFileSync(path.join(root, f), 'utf8'), c
 load('core/parsers.js');
 load('core/safety.js');
 load('core/profiles.js');
+load('core/shifts.js');
 for (const f of fs.readdirSync(path.join(root, 'profiles')).sort()) load('profiles/' + f);
 const core = vm.runInContext(`({ setEcu: e => { currentEcu = e; }, frames, demux, payload, bitmap, parseDtcs,
   decodeReadiness, decodePid, parseMode06, positives, encodeFrames, vinOf, redactVinRaw, PROFILES, detectProfile,
   isAllowedRequest, resolveDashboard, tileState, STD_TILES, DASH_LIMITS, supportedPids, visibleTiles, MID_NAMES,
-  kmhPer1000, gearBinOf, steadyGearSample, learnGearRatios, gearFromRatios })`, ctx);
+  analyseShifts, summariseShifts, judgeShift, shiftReference, samplesFromTripCsv, kmhPer1000, gearBinOf, steadyGearSample, learnGearRatios, gearFromRatios })`, ctx);
 const honda = core.PROFILES.find(p => p.id === 'honda-crv-2015-diesel').parsers;
 const P = { ...core, ...honda };
 P.setEcu('10');
@@ -100,6 +101,86 @@ t('shift detector finds a 1→2 with flare', () => {
   });
   assert.strictEqual(out.length, 1);
   assert.strictEqual(out[0].from, 1); assert.strictEqual(out[0].to, 2); assert.strictEqual(out[0].flare, 100);
+});
+
+/* ---------- Low-gear shift analysis (core/shifts.js) ---------- */
+// One simulated pull-away: 1st, then a 1→2 shift of a known length, then 2nd, sampled every `step` ms from `phase`.
+function pullAway({ t0 = 0, len = 0.8, step = 130, phase = 0, atf = 15, flare = 0, pedal = 12 }){
+  const out = [], T = 2.5;                               // the shift starts 2.5 s after pulling away
+  for (let ms = phase; ms < 6000; ms += step){
+    const x = ms / 1000, output = 60 + 110 * x, p = Math.max(0, Math.min(1, (x - T) / len));
+    const ratio = 4.70 + (2.84 - 4.70) * p, bump = p > 0 && p < 0.35 ? flare : 0;
+    out.push({ ms: t0 + ms, output: Math.round(output), turbine: Math.round(output * (bump ? 4.70 : ratio) + bump), speed: 10, atf, volts: 14, pedal });
+  }
+  return out;
+}
+const drive = list => list.flatMap((o, i) => [...pullAway({ ...o, t0: i * 10000 }), { ms: i * 10000 + 6100, turbine: 700, output: 0, atf: o.atf }]);
+
+t('shift timing: the true length always lies between min and dur, whatever the sampling phase', () => {
+  for (const len of [0.5, 0.9, 1.6]) for (let phase = 0; phase < 130; phase += 13){
+    const { shifts } = P.analyseShifts(pullAway({ len, phase }), P.ZF9);
+    assert.strictEqual(shifts.length, 1);
+    const x = shifts[0];
+    // A ratio within 3 % still counts as the gear, so the ends of the slide are not visible: allow for that part.
+    const seen = len * (1 - (0.03 * 4.70 + 0.03 * 2.84) / (4.70 - 2.84));
+    assert.ok(x.from === 1 && x.to === 2 && x.quality === 'good');
+    assert.ok(x.min <= len && x.dur >= seen, `len ${len}: ${x.min}–${x.dur}`);
+    assert.ok(Math.abs(x.slide - 0.8 * len) < 0.05, `slide ${x.slide} for ${len}`);
+  }
+});
+
+t('shift tracker: flare is slip above the old gear, not normal acceleration', () => {
+  same(P.analyseShifts(pullAway({}), P.ZF9).shifts[0].flare, 0);
+  const x = P.analyseShifts(pullAway({ flare: 300 }), P.ZF9).shifts[0];
+  assert.ok(x.flare > 280 && x.flare < 320, String(x.flare));
+});
+
+t('shift tracker: sweeping past a gear, a stop, lost replies and a gear that comes back are not shifts', () => {
+  const s = (i, turbine, output) => ({ ms: i * 130, turbine, output, atf: 40 });
+  // 4th to 1st, one sample close to 2nd on the way: one 4→1 shift, no 4→2.
+  const down = P.analyseShifts([[552, 400], [545, 395], [700, 350], [852, 300], [1050, 260], [1175, 250], [1128, 240]].map(([a, b], i) => s(i, a, b)), P.ZF9).shifts;
+  same(down.map(x => [x.from, x.to]), [[4, 1]]);
+  assert.strictEqual(P.analyseShifts([[1410, 300], [1410, 300], [700, 0], [852, 300], [852, 300]].map(([a, b], i) => s(i, a, b)), P.ZF9).shifts.length, 0);
+  const gap = [s(0, 1410, 300), s(1, 1410, 300), s(20, 852, 300), s(21, 852, 300)];
+  assert.strictEqual(P.analyseShifts(gap, P.ZF9).shifts.length, 0, 'a gear change across a 2.5 s gap is not timed');
+  const slip = P.analyseShifts([[852, 300], [852, 300], [1000, 300], [1010, 300], [852, 300]].map(([a, b], i) => s(i, a, b)), P.ZF9);
+  assert.strictEqual(slip.shifts.length, 0); assert.strictEqual(slip.slips.length, 1); assert.strictEqual(slip.slips[0].gear, 2);
+});
+
+const verdict = (list, history = []) => { const sum = P.summariseShifts(P.analyseShifts(drive(list), P.ZF9).shifts, history, P.WARM_SHIFTS); return { sum, text: P.judgeShift(sum, 1, 2).map(l => `${l.level}: ${l.text}`).join('\n') }; };
+t('verdict: slow when cold, and it says so against the same drive warm', () => {
+  const cold = Array(4).fill({ len: 1.7, atf: 12 }), warm = Array(4).fill({ len: 0.8, atf: 55 });
+  const v = verdict([...cold, ...warm]).text;
+  assert.match(v, /warn: 1→2 is slower when cold: typically 1\.\d\d s cold \(4 shifts\) against 0\.\d\d s warm on this drive/);
+  assert.match(v, /4 of 8 1→2 shifts took longer than 1\.40 s/); assert.match(v, /No sign of slip/);
+  assert.doesNotMatch(v, /pedal was/);
+  assert.match(verdict([...cold.map(x => ({ ...x, pedal: 5 })), ...warm.map(x => ({ ...x, pedal: 25 }))]).text, /pedal was lighter in the cold shifts/);
+});
+t('verdict: normal, too few, warm only, and slip', () => {
+  assert.match(verdict([...Array(4).fill({ len: 0.8, atf: 12 }), ...Array(4).fill({ len: 0.8, atf: 55 })]).text, /ok: 1→2 is not clearly slower when cold/);
+  assert.match(verdict(Array(2).fill({ atf: 12 })).text, /Only 2 usable cold 1→2 shifts/);
+  assert.match(verdict(Array(4).fill({ atf: 50 })).text, /cold question is still open/);
+  assert.match(verdict(Array(4).fill({ atf: 12, flare: 300 })).text, /bad: Revs typically rise [23]\d\d rpm/);
+  assert.match(P.judgeShift([], 1, 2)[0].text, /No 1→2 shift/);
+});
+t('normal shift times come from this car\'s own warm history once there are eight', () => {
+  const own = n => Array.from({ length: n }, () => ({ from: 1, to: 2, dur: 0.7, atf: 60, quality: 'good' }));
+  same(P.shiftReference(1, 2, own(7), P.WARM_SHIFTS).source, 'known');
+  const r = P.shiftReference(1, 2, [...own(8), { from: 1, to: 2, dur: 3, atf: 10, quality: 'good' }], P.WARM_SHIFTS);
+  same([r.source, r.typical, r.n], ['own', 0.7, 8]);
+  same(P.shiftReference(4, 3, [], P.WARM_SHIFTS), null);
+});
+t('shift test stages follow oil temperature and shift counts', () => {
+  const id = (startAtf, atf, cold, warm) => P.shiftTestStage({ startAtf, atf, cold, warm }).id;
+  same([id(null, null, 0, 0), id(8, 8, 0, 0), id(8, 20, 5, 0), id(8, 30, 2, 0), id(8, 45, 5, 2), id(8, 50, 5, 5), id(45, 50, 0, 5)],
+    ['nodata', 'cold', 'coldDone', 'warming', 'warm', 'done', 'done']);
+});
+t('saved files: a trip CSV with shaft speeds is analysed, one without is refused', () => {
+  const rows = drive([{ len: 0.8, atf: 15 }]).map(s => [new Date(1e12 + s.ms).toISOString(), s.speed ?? '', s.atf, s.turbine, s.output].join(','));
+  const run = P.stParseFile(['t,speed,atf,turbine,output', ...rows].join('\n'));
+  same(run.shifts.map(x => [x.from, x.to, x.atf]), [[1, 2, 15]]);
+  assert.strictEqual(P.stParseFile('t,speed,gear\n2026-01-01T00:00:00Z,1,1'), null);
+  assert.strictEqual(P.stParseFile('{"format":"other"}'), null);
 });
 
 t('frame encoder round-trips through demux (29-bit and 11-bit)', () => {

@@ -20,7 +20,7 @@ const t = (name, fn) => pending.push([name, fn]);
 
 /* ---------- Pure parts: parsers, allowlist, responder, profiles ---------- */
 const pure = vm.createContext({ console });
-for (const f of ['core/parsers.js', 'core/safety.js', 'core/replay.js', 'core/profiles.js',
+for (const f of ['core/parsers.js', 'core/safety.js', 'core/replay.js', 'core/profiles.js', 'core/shifts.js',
   ...fs.readdirSync(path.join(root, 'profiles')).sort().map(f => 'profiles/' + f)])
   vm.runInContext(src(f), pure, { filename: f });
 const P = vm.runInContext(`({ demux, frames, positives, vinOf, makeReplayResponder, DROP_FROM_SESSION, isAllowedRequest,
@@ -165,7 +165,7 @@ function appSandbox({ clock = null, timeScale = 1 } = {}){
     globals.Date = ClockDate;
   }
   const ctx = vm.createContext(globals);
-  const files = ['core/parsers.js', 'core/safety.js', 'core/replay.js', 'core/transport.js', 'core/profiles.js',
+  const files = ['core/parsers.js', 'core/safety.js', 'core/replay.js', 'core/transport.js', 'core/profiles.js', 'core/shifts.js',
     ...fs.readdirSync(path.join(root, 'profiles')).sort().map(f => 'profiles/' + f), 'core/app.js'];
   for (const f of files) vm.runInContext(src(f), ctx, { filename: f });
   const writes = [];
@@ -326,6 +326,45 @@ t('auto-detect starts on the generic profile until a VIN is read', async () => {
   await s.run(`connectReplay(__rep, 'crv')`);
   assert.strictEqual(s.run('activeProfile.id'), 'honda-crv-2015-diesel');
   assert.match(s.ctx.document.getElementById('dTiles').innerHTML, /id="tAtf"/);
+});
+
+/* ---------- Low-gear shift test ---------- */
+t('headless: shift test on the CR-V replay times shifts, sends only read requests and saves nothing to history', async () => {
+  let now = DRIVE_EPOCH;
+  const s = appSandbox({ clock: () => now, timeScale: 20 });
+  s.ctx.__rep = readReplay(CRV); s.ctx.__tick = () => { now += 100; };
+  await s.run(`connectReplay(__rep, 'crv')`);
+  s.run(`{ const w = transport.write; transport.write = b => { __writes.push(new TextDecoder().decode(b).trim()); __tick();
+    if (__writes.length === 700) $('stExit').onstop(); return w(b); }; }`);
+  s.ctx.document.getElementById('stExit').onstop = () => s.listeners['stExit:click'].forEach(f => f());
+  await s.click('stStart');
+  const out = s.els.stOut.innerHTML, sent = new Set(s.writes);
+  assert.deepStrictEqual([...sent].sort(), ['0104', '0105', '0149', '223083']);
+  assert.ok(s.writes.filter(w => w === '223083').length > s.writes.length * 0.8, 'nearly every request is the gearbox block');
+  assert.match(out, /REPLAY, not a live car/); assert.match(out, /<svg id="stChart"/); assert.match(out, /1→2/);
+  assert.match(out, /cold question is still open/);
+  assert.strictEqual(s.run(`localStorage.getItem('crv-shift-history')`), null);
+  assert.strictEqual(s.run(`localStorage.getItem('crv-shift-last')`), null);
+  assert.ok(s.els.st.classList.contains('hidden')); assert.strictEqual(s.run('busy'), false);
+  // The downloaded file gives the same shifts when it is opened again.
+  s.ctx.__files = []; s.run('download = (name, text) => __files.push({ name, text })'); await s.click('stDl');
+  const f = s.ctx.__files[0]; assert.match(f.name, /^crv-shift-test-2026-12-17T12-00-\d\d\.json$/);
+  s.ctx.__text = f.text;
+  const again = s.run(`profileById('honda-crv-2015-diesel').parsers.stParseFile(__text)`);
+  assert.ok(again.shifts.length > 5);
+  assert.strictEqual(JSON.stringify(again.shifts), JSON.stringify(JSON.parse(f.text).shifts));
+  assert.doesNotMatch(f.text, /SHSRE|"vin"/i);
+});
+
+t('saved sessions carry the time of every reply', async () => {
+  let now = DRIVE_EPOCH;
+  const s = appSandbox({ clock: () => now });
+  s.ctx.__rep = readReplay(CRV);
+  await s.run(`connectReplay(__rep, 'crv')`);
+  now += 5000; await s.run(`command('223083')`); now += 200; await s.run(`command('223083')`);
+  const rep = JSON.parse(s.run(`JSON.stringify(sessionToReplay(''))`));
+  assert.deepStrictEqual(rep.times['223083'], [5000, 5200]);
+  for (const k of Object.keys(rep.responses)) assert.strictEqual(rep.times[k].length, rep.responses[k].length);
 });
 
 /* ---------- MINI F55 profile ---------- */
