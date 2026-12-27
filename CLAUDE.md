@@ -61,8 +61,8 @@ tests/parsers.test.js         loads core + every profile in a sandbox and tests 
 tests/safety.test.js          allowlist, fuzz over every service byte, sandboxed command() never writes a blocked request
 tests/replay.test.js          responder + clock, privacy over every replays/*.json, headless run of the real app
                               (initElm, codes, readiness, drive dashboard, trip/shift CSV) against the CR-V demo replay
-tests/fixtures/crv-drive-v0.13.json  CR-V drive dashboard + trip/shift CSV recorded headless on the demo replay with
-                              v0.13; the CR-V profile must reproduce it exactly (uploaded CSVs are analysed in this format)
+tests/fixtures/crv-drive-v0.17.json  CR-V drive dashboard + trip/shift CSV recorded headless on the demo replay with
+                              v0.17; the CR-V profile must reproduce it exactly (uploaded CSVs are analysed in this format)
 ```
 
 ### Replays drive the tests
@@ -93,7 +93,9 @@ when connected), `init()` (wire the card buttons), `stop()`, `dashboard`, `parse
   (see the comment above `STD_TILES`). Petrol tiles: `throttle`, `stft`, `ltft`, `catTemp`. Core polls each tile's standard 01 PID, draws it and adds its banner warning.
 - Trip CSV columns are always `t,speed,gear,rpm`, then one per tile (`key`) in tile order, then `csvExtra` (values
   taken from `sample()`). **Never change the CR-V's tiles or columns**: the test against
-  `tests/fixtures/crv-drive-v0.13.json` fails on any change, and uploaded CSVs are analysed against that format.
+  `tests/fixtures/crv-drive-v0.17.json` fails on any change, and uploaded CSVs are analysed against that format.
+- Engine readings go through `makeReadings()`: one lost reply keeps the last value, two drop that PID, three in a row across all
+  PIDs (engine off) drop them all, and so does a pause of over 10 s. Dropped readings show `—` and are empty in the trip CSV.
 - `limits` overrides `DASH_LIMITS` (coolant warn 102 / bad 108 °C, charging low < 12.8 V with engine running, over 15.0 V).
   `rpmMax` (default 5000) scales the rpm arc; `rpmBands` (default `[2500, 4000]`) colour it green and red.
 - `sample: async () => ({speed, gear:{gear,label}, volts, …})` supplies manufacturer readings each update; missing speed
@@ -107,8 +109,10 @@ when connected), `init()` (wire the card buttons), `stop()`, `dashboard`, `parse
 - Polls `22 3083` almost exclusively, because the gap between replies limits shift timing. One other PID (49 pedal, 04 load,
   05 coolant) per five readings, never during a shift. Both shaft speeds come from one block, so each ratio is exact.
 - `dur` has the same definition as the shifts CSV and findings.md (last sample in old gear → first in new). `min`–`dur`
-  brackets the truth; `slide` is the interpolated 10–90 % ratio change; `flare` is slip above the old gear's ratio (the older
-  shifts CSV counts ordinary acceleration as flare too, so do not compare the two flare figures).
+  brackets the truth; `slide` is the interpolated 10–90 % ratio change; `flare` is slip above the old gear's ratio.
+- Since v0.17 the drive dashboard's shifts CSV uses the same tracker. Shifts CSVs from before v0.17 can misread the start of a shift
+  and count ordinary acceleration as flare: analyse the trip CSV instead (Low-gear shift test → Analyse a drive you already saved).
+- The tracker needs to see a new gear twice, so with Shift focus off (about 0.5 s per reading) a shift just before a stop can be missed.
 - `WARM_SHIFTS` limits: 1→2 is measured (17 Dec 2026); the other slow limits are scaled estimates until 8 warm shifts are
   in the browser's own history (`crv-shift-history`, real drives only).
 - File `crv-shift-test/1`: `fields` names the columns of `samples`; `shifts` and `slips` are the results. Upload this for analysis.

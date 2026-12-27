@@ -22,7 +22,8 @@ function gearOf(a){
   if (!a) return null;
   if (a.output <= 100) return {gear:null, label:'P/N', state:'stopped'};
   const r = a.turbine / a.output, i = ZF9.reduce((b,x,k) => Math.abs(x-r) < Math.abs(ZF9[b]-r) ? k : b, 0);
-  return Math.abs(ZF9[i]-r) < 0.06 ? {gear:i+1, label:String(i+1), state:'engaged', ratio:r} : {gear:null, label:'…', state:'shifting', ratio:r};
+  // 0.06 either way, or 3 % if that is more: 1st (4.70) reads 4.56–4.60 as it takes up drive (26 Dec 2026).
+  return Math.abs(ZF9[i]-r) < Math.max(0.06, SHIFT_TOL*ZF9[i]) ? {gear:i+1, label:String(i+1), state:'engaged', ratio:r} : {gear:null, label:'…', state:'shifting', ratio:r};
 }
 // Level-check phase per Honda 9-speed procedure: 32 °C, blip, then 40–46 °C window.
 function svcPhaseOf(t, blipDone){
@@ -31,25 +32,11 @@ function svcPhaseOf(t, blipDone){
   if (!blipDone) return t < 32 ? 'warm' : 'blip';
   return t < 40 ? 'heat' : 'window';
 }
-// Shift detector: feed samples {ms, turbine, output, atf, speed}; returns a completed shift or null.
+// Shift detector for the drive dashboard: feed samples {ms, turbine, output, atf, speed, coolant, load}; returns a completed
+// shift or null. The timing is core/shifts.js, the same as the low-gear shift test, so the two always agree.
 function makeShiftDetector(){
-  let lastEng=null, trans=null;
-  return function(smp){
-    const g = gearOf(smp);
-    if (!g) return null;
-    if (g.state === 'engaged'){
-      let done = null;
-      if (trans && lastEng && g.gear !== lastEng.gear){
-        done = {from:lastEng.gear, to:g.gear, start:lastEng.ms, end:smp.ms, dur:(smp.ms-lastEng.ms)/1000,
-                flare: Math.max(0, trans.maxTurb - lastEng.turbine), atf:lastEng.atf, speed:lastEng.speed, turbAtStart:lastEng.turbine};
-      }
-      lastEng = {gear:g.gear, ms:smp.ms, turbine:smp.turbine, atf:smp.atf, speed:smp.speed}; trans = null;
-      return done;
-    }
-    if (g.state === 'shifting' && lastEng){ trans ||= {maxTurb:smp.turbine}; trans.maxTurb = Math.max(trans.maxTurb, smp.turbine); }
-    if (g.state === 'stopped'){ lastEng=null; trans=null; }
-    return null;
-  };
+  const tracker = makeShiftTracker(ZF9);
+  return smp => { const x = tracker.push(smp); return x && {...x, turbAtStart:x.shiftRpm}; };
 }
 
 /* ---------- Drive dashboard tile ---------- */
@@ -77,10 +64,10 @@ async function gbStart(){
       try { g = parseGb3087(positives(await command('223087', 2500),'22','3087')['1E']); } catch(e){}
       // Gear is derived from the measured turbine/output ratio (validated against ZF 9HP ratios on two drives).
       // Block 3087 bytes 20-21 tracked gear on one drive but stayed at 02 F8 on another, so it is shown only as a raw status code.
+      const live = gearOf(a);
       if (a){
-        if (a.output > 100){
-          const r = a.turbine / a.output, i = ZF9.reduce((b,x,k) => Math.abs(x-r) < Math.abs(ZF9[b]-r) ? k : b, 0);
-          if (Math.abs(ZF9[i]-r) < 0.06){ $('gbGear').textContent = String(i+1); $('gbGearNote').innerHTML = '<span class="ok">Engaged (from shaft speeds)</span>'; }
+        if (live.state !== 'stopped'){
+          if (live.gear){ $('gbGear').textContent = live.label; $('gbGearNote').innerHTML = '<span class="ok">Engaged (from shaft speeds)</span>'; }
           else { $('gbGear').textContent = '…'; $('gbGearNote').innerHTML = '<span class="warn">Shifting</span>'; }
         } else { $('gbGear').textContent = '—'; $('gbGearNote').textContent = 'Stationary / P / N'; }
       }
@@ -90,10 +77,10 @@ async function gbStart(){
         $('gbAtfNote').innerHTML = a.atf < 40 ? 'Cold' : a.atf <= 95 ? '<span class="ok">Normal range</span>' : a.atf <= 110 ? '<span class="warn">Warm — heavy use</span>' : '<span class="bad">Hot</span>';
         $('gbTurb').textContent = a.turbine; $('gbOut').textContent = a.output; $('gbSpd').textContent = a.speed;
         $('gbVolt').textContent = `System voltage ${a.volts.toFixed(1)} V`;
-        if (a.output > 100){
-          const r = a.turbine / a.output, near = ZF9.reduce((best,x,i) => Math.abs(x-r) < Math.abs(ZF9[best]-r) ? i : best, 0);
-          $('gbRatio').textContent = r.toFixed(2);
-          $('gbRatioNote').innerHTML = Math.abs(ZF9[near]-r) < 0.05 ? `<span class="ok">Matches ${near+1}${['st','nd','rd'][near]||'th'} (${ZF9[near]})</span>` : '<span class="warn">Between ratios — shifting or converter slip</span>';
+        if (live.state !== 'stopped'){
+          const near = live.gear-1;
+          $('gbRatio').textContent = live.ratio.toFixed(2);
+          $('gbRatioNote').innerHTML = live.gear ? `<span class="ok">Matches ${live.gear}${['st','nd','rd'][near]||'th'} (${ZF9[near]})</span>` : '<span class="warn">Between ratios — shifting or converter slip</span>';
         } else { $('gbRatio').textContent = '—'; $('gbRatioNote').textContent = 'Stationary'; }
       }
       await delay(400);
@@ -436,7 +423,7 @@ registerProfile({
   discoveryNote: '<b>Status:</b> all likely ranges are now swept. Over broadcast read requests this car exposes engine block 300D and gearbox blocks 3080–309F only.',
   jobsHtml, cardsHtml, overlaysHtml,
   buttons: ['stStart','gbLive','coldCheck','svcStart'],
-  // Drive dashboard: tiles and trip CSV columns as recorded since v0.11 (tests/fixtures/crv-drive-v0.13.json).
+  // Drive dashboard: tiles and trip CSV columns as recorded since v0.11 (tests/fixtures/crv-drive-v0.17.json).
   // Trip CSV: t,speed,gear,rpm,coolant,atf,boost_bar,volts,load,rail_bar,turbine,output
   dashboard: {
     tiles: ['coolant', ATF_TILE, 'boost', 'volts', 'load', 'rail'],

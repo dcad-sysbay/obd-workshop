@@ -2,7 +2,7 @@
    discovery, read-only console, drive dashboard, profile selection, replay and session saving.
    Vehicle-specific features come from the active profile (profiles/*.js). */
 'use strict';
-const VERSION = '0.16';
+const VERSION = '0.17';
 let reading=false, loopTimer=null, busy=false, lastRpm=0, surveyReport=null;
 
 const setStatus = (s,on=false) => { $('status').textContent=s; $('dot').classList.toggle('live',on); };
@@ -386,28 +386,31 @@ async function driveStart(){
   $('dFast').classList.toggle('hidden', !D.shiftDetector);
   $('drive').classList.remove('hidden'); keepAwake(true);
   try { await document.documentElement.requestFullscreen?.(); await screen.orientation?.lock?.('landscape'); } catch(e){}
-  let n=0, baro=null, mil=false, rpmLast=null, spdLast=null, voltLast=null, vals={}; const t0=Date.now(), pid={};
+  let n=0, baro=null, mil=false, spdLast=null, spdMiss=0, voltLast=null, vals={}, lastAt=Date.now(); const t0=Date.now(), readings=makeReadings(), pid=readings.pid;
   const due = (t, fast) => n % t.every[fast ? 1 : 0] === 0;
-  const readTiles = async (list, fast) => { for (const t of list) if (due(t, fast)){ const b = await pid1(t.pid, t.ecu); if (b) pid[t.pid] = b; } };
+  const readTiles = async (list, fast) => { for (const t of list) if (due(t, fast)){ readings.put(t.pid, await pid1(t.pid, t.ecu)); } };
   const detect = D.shiftDetector ? D.shiftDetector() : null; shifts=[]; $('dShifts').classList.add('hidden');
   try {
     while (driving && connected()){
+      // After a pause nothing on screen is current: forget it and read everything again on this update.
+      if (Date.now()-lastAt > DASH_PAUSE){ readings.clear(); spdLast=voltLast=null; vals={}; n=0; }
+      lastAt = Date.now();
       const a = D.sample ? await D.sample() : null;
       const fast = fastMode && !!detect;
-      const r = (!fast || n % 2 === 0) ? await pid1('0C') : null;
+      if (!fast || n % 2 === 0) readings.put('0C', await pid1('0C'));
       await readTiles(early, fast);
       if (a && detect && a.turbine != null){
-        // Shift rows carry the previous update's coolant and load (the values on screen when the shift began).
-        const sh = detect({ms:Date.now(), turbine:a.turbine, output:a.output, atf:a.atf, speed:a.speed});
-        if (sh){ shifts.push({...sh, t:new Date(sh.start).toISOString(), coolant:vals.coolant ?? null, load:vals.load ?? null}); renderShifts(); }
+        // Shift rows carry the coolant and load that were on screen when the shift began.
+        const sh = detect({ms:Date.now(), turbine:a.turbine, output:a.output, atf:a.atf, speed:a.speed, coolant:vals.coolant, load:vals.load});
+        if (sh){ shifts.push({...sh, t:new Date(sh.start).toISOString()}); renderShifts(); }
       }
-      if (a?.speed != null) spdLast = a.speed; else { const s = await pid1('0D'); if (s) spdLast = s[0]; }
+      if (a?.speed != null){ spdLast = a.speed; spdMiss = 0; }
+      else { const s = await pid1('0D'); if (s){ spdLast = s[0]; spdMiss = 0; } else if (++spdMiss >= 2) spdLast = null; }
       if (a?.volts != null) voltLast = a.volts; else if (n % 5 === 0) voltLast = await atrv() ?? voltLast;
       await readTiles(later, fast);
       if (n % (fast ? 120 : 15) === 0){ const s = await pid1('01'); if (s) mil = !!(s[0] & 128);
         if (wantBaro && baro == null){ const b = await pid1('33', D.baroEcu || engineEcu()); if (b) baro = b[0]; } }
-      if (r) rpmLast = Math.round((r[0]*256+r[1])/4);
-      const rpm = rpmLast;
+      const rpm = pid['0C'] ? Math.round((pid['0C'][0]*256+pid['0C'][1])/4) : null;
       const ctx = {pid, a, rpm, speed:spdLast, volts:voltLast, baro, limits:D.limits};
       const g = a?.gear || (D.gear ? D.gear(ctx) : null);
       const states = tiles.map(t => tileState(t, ctx));
