@@ -16,7 +16,7 @@ load('core/shifts.js');
 for (const f of fs.readdirSync(path.join(root, 'profiles')).sort()) load('profiles/' + f);
 const core = vm.runInContext(`({ setEcu: e => { currentEcu = e; }, frames, demux, payload, bitmap, parseDtcs,
   decodeReadiness, decodePid, parseMode06, positives, encodeFrames, vinOf, redactVinRaw, PROFILES, detectProfile,
-  isAllowedRequest, resolveDashboard, tileState, STD_TILES, DASH_LIMITS, supportedPids, visibleTiles, MID_NAMES,
+  isAllowedRequest, resolveDashboard, tileState, STD_TILES, DASH_LIMITS, supportedPids, visibleTiles, makeReadings, MID_NAMES,
   analyseShifts, summariseShifts, judgeShift, shiftReference, samplesFromTripCsv, kmhPer1000, gearBinOf, steadyGearSample, learnGearRatios, gearFromRatios })`, ctx);
 const honda = core.PROFILES.find(p => p.id === 'honda-crv-2015-diesel').parsers;
 const P = { ...core, ...honda };
@@ -94,13 +94,35 @@ t('ATF level-check phases', () => {
   same(ph, ['warm', 'blip', 'heat', 'window', 'hot', 'nodata']);
 });
 
-t('shift detector finds a 1→2 with flare', () => {
+t('dashboard shift detector finds a 1→2; revving in 1st is not flare', () => {
   const d = P.makeShiftDetector(); const out = [];
   [[700, 0], [1400, 298], [1600, 340], [1700, 420], [1250, 440], [1300, 458]].forEach(([tu, o], i) => {
     const r = d({ ms: i * 120, turbine: tu, output: o, atf: 15, speed: 10 }); if (r) out.push(r);
   });
   assert.strictEqual(out.length, 1);
-  assert.strictEqual(out[0].from, 1); assert.strictEqual(out[0].to, 2); assert.strictEqual(out[0].flare, 100);
+  assert.strictEqual(out[0].from, 1); assert.strictEqual(out[0].to, 2); assert.strictEqual(out[0].flare, 0);
+  assert.strictEqual(out[0].turbAtStart, 1600);
+});
+t('1st gear reading 4.57–4.60 is still 1st: the shift is not started early (26 Dec 2026, logged as 1.97 s)', () => {
+  // [ms, turbine, output] around the 1→2 at 21 °C gearbox oil.
+  const smp = [[0, 1187, 251], [212, 1239, 262], [347, 1211, 257], [724, 1165, 255], [845, 1149, 250], [1048, 1122, 249], [1246, 1071, 258],
+    [1427, 1024, 272], [1552, 920, 267], [1809, 883, 280], [1948, 878, 302], [2316, 879, 309], [2463, 923, 323]].map(([ms, turbine, output]) => ({ ms, turbine, output, atf: 21, speed: 9 }));
+  assert.strictEqual(P.gearOf(smp[3]).gear, 1); assert.strictEqual(P.gearOf(smp[4]).gear, 1);
+  assert.strictEqual(P.gearOf(smp[6]).state, 'shifting');
+  const d = P.makeShiftDetector(), out = smp.map(d).filter(Boolean);
+  assert.strictEqual(out.length, 1); assert.strictEqual(out[0].dur, 1.103); assert.strictEqual(out[0].flare, 0);
+  same(out[0].dur, P.analyseShifts(smp, P.ZF9).shifts[0].dur);
+});
+t('dashboard readings: one miss keeps a value, silence drops them, unsupported PIDs do not count', () => {
+  const r = P.makeReadings();
+  r.put('0C', [1, 2]); r.put('05', [60]);
+  for (let i = 0; i < 5; i++) r.put('0F', null);                      // never answered: unsupported
+  same(Object.keys(r.pid).sort(), ['05', '0C']);
+  r.put('05', null); same(r.pid['05'], [60]); r.put('0C', [1, 3]); r.put('05', null); assert.ok(!('05' in r.pid)); assert.ok('0C' in r.pid);
+  r.put('05', [61]); r.put('04', [9]);
+  r.put('0C', null); r.put('05', null); assert.ok('04' in r.pid); r.put('04', null);
+  same(Object.keys(r.pid), [], 'three lost in a row: the engine is off');
+  r.put('0C', [1, 4]); same(r.pid, { '0C': [1, 4] });
 });
 
 /* ---------- Low-gear shift analysis (core/shifts.js) ---------- */

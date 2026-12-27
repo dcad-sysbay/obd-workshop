@@ -233,11 +233,11 @@ t('headless: replay buttons come from replays/index.json', async () => {
 // recordDrive() runs the real drive dashboard headless on the CR-V replay with a controlled clock (each request
 // written moves time on 100 ms), stops after `rows` dashboard updates, then taps "Save trip CSV". It returns every
 // request sent, a snapshot of the dashboard after each update, and the files that would be downloaded.
-// tests/fixtures/crv-drive-v0.13.json holds the same recording made with v0.13 (before the dashboard moved into
-// the profiles); the CR-V must reproduce it exactly. To re-record (only for a deliberate change to the CR-V output):
+// tests/fixtures/crv-drive-v0.17.json holds the same recording made with v0.17 (which changed only the shift results and
+// the gear shown while 1st takes up drive); the CR-V must reproduce it exactly. To re-record (only for a deliberate change to the CR-V output):
 //   WRITE_DRIVE_GOLDEN=1 node tests/replay.test.js
 const DRIVE_EPOCH = Date.UTC(2026, 11, 17, 12, 0, 0);
-const GOLDEN = path.join(__dirname, 'fixtures', 'crv-drive-v0.13.json');
+const GOLDEN = path.join(__dirname, 'fixtures', 'crv-drive-v0.17.json');
 async function recordDrive({ profile = null, fast = false, rows = 60, tiles = [] } = {}){
   let now = DRIVE_EPOCH;
   const s = appSandbox({ clock: () => now, timeScale: 20 });
@@ -269,11 +269,11 @@ const CRV_TILES = ['tCool', 'tAtf', 'tBoost', 'tVolt', 'tLoad', 'tRail'];
 const tileMarkup = html => html.replace(/>\s+</g, '><').trim();
 
 if (process.env.WRITE_DRIVE_GOLDEN) t('write the CR-V drive recording', async () => {
-  const html = src('index.html'), m = html.match(/<div class="dtiles"[^>]*>([\s\S]*?)\n  <\/div>/);
   const out = { about: 'CR-V drive dashboard and trip/shift CSV recorded headless on replays/crv-2015-diesel.json. ' +
-    'The CR-V profile must reproduce this exactly (tests/replay.test.js).', tilesHtml: tileMarkup(m ? m[1] : '') };
+    'The CR-V profile must reproduce this exactly (tests/replay.test.js).', tilesHtml: '' };
   for (const [k, o] of [['normal', { rows: 120 }], ['fast', { rows: 600, fast: true }]]){
     const r = await recordDrive({ ...o, tiles: CRV_TILES });
+    out.tilesHtml = tileMarkup(r.s.ctx.document.getElementById('dTiles').innerHTML);
     out[k] = { writes: r.writes.join(' '), snaps: r.snaps, files: r.files };
   }
   fs.mkdirSync(path.dirname(GOLDEN), { recursive: true });
@@ -283,7 +283,7 @@ if (process.env.WRITE_DRIVE_GOLDEN) t('write the CR-V drive recording', async ()
 if (!process.env.WRITE_DRIVE_GOLDEN){
   const golden = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
   for (const [k, o] of [['normal', { rows: 120 }], ['fast', { rows: 600, fast: true }]])
-    t(`headless: CR-V drive dashboard and trip/shift CSV match v0.13 exactly (${k} mode)`, async () => {
+    t(`headless: CR-V drive dashboard and trip/shift CSV match the recording exactly (${k} mode)`, async () => {
       const r = await recordDrive({ ...o, tiles: CRV_TILES }), g = golden[k];
       assert.strictEqual(r.title, 'CR-V · drive');
       assert.strictEqual(tileMarkup(r.s.ctx.document.getElementById('dTiles').innerHTML), golden.tilesHtml, 'tile markup');
@@ -326,6 +326,47 @@ t('auto-detect starts on the generic profile until a VIN is read', async () => {
   await s.run(`connectReplay(__rep, 'crv')`);
   assert.strictEqual(s.run('activeProfile.id'), 'honda-crv-2015-diesel');
   assert.match(s.ctx.document.getElementById('dTiles').innerHTML, /id="tAtf"/);
+});
+
+// The dashboard on the CR-V replay, one snapshot per update. at(i, s) runs after update i and can change what answers.
+async function driveWith(rows, at){
+  let now = DRIVE_EPOCH, n = 0;
+  const s = appSandbox({ clock: () => now, timeScale: 20 }), seen = [];
+  s.ctx.__rep = readReplay(CRV); s.ctx.__tick = ms => { now += ms; }; s.ctx.__mute = null;
+  await s.run(`connectReplay(__rep, 'crv')`);
+  s.run(`{ const c = command; command = (x, ms) => { __tick(100); return __mute?.test(x) ? Promise.resolve('NO DATA\\r\\r>') : c(x, ms); }; }`);
+  const $ = id => s.ctx.document.getElementById(id), show = id => $(id).querySelector('.v span').textContent;
+  Object.defineProperty($('dRec'), 'textContent', { get: () => '', set(){
+    seen.push({ rpm: $('dRpm').textContent, speed: $('dSpd').textContent, warn: $('dWarn').textContent, coolant: show('tCool'), load: show('tLoad'),
+      rail: show('tRail'), boost: show('tBoost'), atf: show('tAtf'), volts: show('tVolt'), row: s.run('trip[trip.length-1]') });
+    if (++n >= rows) s.run('driving = false'); else at(n, s); } });
+  await s.run('driveStart()');
+  return seen;
+}
+t('headless: engine readings go blank when the engine ECU stops answering, and come back with it', async () => {
+  const seen = await driveWith(30, (i, s) => { if (i === 10) s.ctx.__mute = /^01/; if (i === 20) s.ctx.__mute = null; });
+  assert.match(seen[9].rpm, /^\d+ rpm$/); assert.notStrictEqual(seen[9].coolant, '—');
+  for (const x of seen.slice(11, 20)){
+    assert.strictEqual(x.rpm, '— rpm');
+    for (const k of ['coolant', 'load', 'rail', 'boost']) assert.strictEqual(x[k], '—', k);
+    for (const k of ['rpm', 'coolant', 'load', 'rail_bar', 'boost_bar']) assert.strictEqual(x.row[k], '', `${k} in the trip CSV`);
+    assert.notStrictEqual(x.atf, '—', 'the gearbox still answers'); assert.notStrictEqual(x.volts, '—');
+    assert.doesNotMatch(x.warn, /charging low/, 'no charging warning with the engine off');
+  }
+  const back = seen[29];
+  assert.match(back.rpm, /^\d+ rpm$/);
+  for (const k of ['coolant', 'load', 'rail', 'boost']) assert.notStrictEqual(back[k], '—', k);
+});
+t('headless: one lost reply keeps the last reading', async () => {
+  const seen = await driveWith(14, (i, s) => { s.ctx.__mute = i === 10 ? /^0105/ : null; });
+  assert.strictEqual(seen[10].coolant, seen[9].coolant); assert.notStrictEqual(seen[10].coolant, '—');
+});
+t('headless: after a long pause nothing from before it is shown', async () => {
+  // 88 minutes with the tablet asleep; on waking, load and rail (read every third update) do not answer.
+  const seen = await driveWith(14, (i, s) => { if (i === 10){ s.ctx.__tick(88*60000); s.ctx.__mute = /^01(04|23)/; } });
+  assert.notStrictEqual(seen[9].load, '—');
+  assert.strictEqual(seen[10].load, '—'); assert.strictEqual(seen[10].row.rail_bar, '');
+  assert.notStrictEqual(seen[10].coolant, '—', 'everything else is read again at once');
 });
 
 /* ---------- Low-gear shift test ---------- */

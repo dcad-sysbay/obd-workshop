@@ -16,8 +16,8 @@ function detectProfile(info){ return PROFILES.find(p => p.match && p.match(info)
       baro?,                                     true if value() needs barometric pressure (PID 33, read once)
       value(ctx), text(v)?, frac(v,ctx)?,        reading (null when unknown), shown text, bar fill 0–1
       level(v,ctx)?, warn(v,ctx)?, csv(v)?}      'warn' | 'bad' | null, banner text or null, CSV cell
-   ctx = {pid:{'05':[bytes]…} last good reply per PID, a: the profile's sample() this update, rpm, speed, volts,
-          baro, limits}. text(), frac(), level(), warn() and csv() are only called with a non-null reading.
+   ctx = {pid:{'05':[bytes]…} last good reply per PID (dropped once the engine stops answering: makeReadings()),
+          a: the profile's sample() this update, rpm, speed, volts, baro, limits}. text(), frac(), level(), warn() and csv() are only called with a non-null reading.
    PIDs with every[0] === 1 are read straight after rpm; slower ones after speed and voltage.
    Dashboard options beyond tiles: see resolveDashboard() and CLAUDE.md (gear(ctx), hideUnsupported, limits …). */
 const DASH_LIMITS = {coolantWarn:102, coolantBad:108, chargeLow:12.8, voltsHigh:15.0, trimWarn:10, trimBad:20, catWarn:900, catBad:1000};
@@ -56,6 +56,21 @@ const STD_TILES = {
     level: (v,c) => v >= c.limits.catBad ? 'bad' : v >= c.limits.catWarn ? 'warn' : null,
     warn: (v,c) => v >= c.limits.catBad ? `Catalyst ${Math.round(v)} °C — ease off (possible misfire)` : null},
 };
+/* Latest engine readings for the drive dashboard. One lost reply keeps the previous value, but a value is never repeated
+   after the engine has gone quiet (switched off): two misses in a row drop that PID, three in a row across all PIDs drop
+   everything. PIDs that have never answered are unsupported, not lost, so they do not count. */
+function makeReadings(){
+  const pid = {}, missed = {};
+  let silent = 0;
+  const clear = () => { for (const p of Object.keys(pid)) delete pid[p]; };
+  return {pid, clear, put(p, bytes){
+    if (bytes){ pid[p] = bytes; missed[p] = 0; silent = 0; return; }
+    if (!(p in missed)) return;
+    if (++missed[p] >= 2) delete pid[p];
+    if (++silent >= 3) clear();
+  }};
+}
+const DASH_PAUSE = 10000;   // ms between updates after which every reading is old (tablet asleep, page in the background)
 // The profile's dashboard with every default filled in. Tiles may be named ('coolant') or given in full.
 function resolveDashboard(p){
   const D = p?.dashboard || {};
